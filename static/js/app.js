@@ -1329,6 +1329,11 @@
         prayerViewDate = new Date();
         renderPrayerPage();
 
+        $('#prayer-today').addEventListener('click', () => {
+            prayerViewDate = new Date();
+            renderPrayerPage();
+        });
+
         $('#prayer-prev-day').addEventListener('click', () => {
             prayerViewDate.setDate(prayerViewDate.getDate() - 1);
             renderPrayerPage();
@@ -1347,36 +1352,35 @@
         $('#prayer-date-label').textContent = formatDateLabel(prayerViewDate);
         $('#prayer-hijri-label').textContent = getApproxHijriDate(prayerViewDate);
 
-        const todayBadge = document.querySelector('.prayer-today-badge');
-        if (todayBadge) {
-            todayBadge.style.display = isSameDay(prayerViewDate, new Date()) ? 'inline-block' : 'none';
-        }
-
-        let prayerData = clonePrayerState(prayerCache[dateStr]);
-        try {
-            const r = await fetch(`/api/prayers/${dateStr}`);
-            const d = await r.json();
-            if (d.success) {
-                prayerData = clonePrayerState(d.prayers);
-                prayerCache[dateStr] = prayerData;
-            }
-        } catch (e) {
-            prayerData = clonePrayerState(prayerCache[dateStr]);
-        }
-
-        if (renderToken !== lastPrayerRenderToken) {
-            return;
-        }
+        const todayBadge = $('#prayer-today');
+        todayBadge.disabled = isSameDay(prayerViewDate, new Date());
+        todayBadge.textContent = todayBadge.disabled ? 'Today' : 'Back to today';
 
         const list = $('#prayer-list');
+        const pending = PRAYERS.some(p => prayerPending.has(`${dateStr}:${p.id}`));
+        if (!pending) {
+            list.setAttribute('aria-busy', 'true');
+            list.querySelectorAll('button').forEach(btn => { btn.disabled = true; });
+            try {
+                const r = await fetch(`/api/prayers/${dateStr}`);
+                const d = await r.json();
+                if (renderToken !== lastPrayerRenderToken) return;
+                if (d.success) prayerCache[dateStr] = clonePrayerState(d.prayers);
+            } catch {
+                // Keep the last known snapshot if this day was previously visited.
+            }
+        }
+        if (renderToken !== lastPrayerRenderToken) return;
+        list.removeAttribute('aria-busy');
         list.innerHTML = '';
+        const prayerData = clonePrayerState(prayerCache[dateStr]);
 
         PRAYERS.forEach(p => {
             const checked = !!prayerData[p.id];
             const item = document.createElement('div');
             item.className = `prayer-item${checked ? ' prayer-completed' : ''}`;
             item.innerHTML = `
-                <button class="prayer-check-btn${checked ? ' checked' : ''}" data-prayer="${p.id}" aria-label="Mark ${p.name}">
+                <button class="prayer-check-btn${checked ? ' checked' : ''}" data-prayer="${p.id}" aria-pressed="${checked}" aria-label="${p.name}">
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>
                 </button>
                 <div class="prayer-info">
@@ -1392,7 +1396,7 @@
                 item.classList.add('prayer-pending');
             }
             btn.addEventListener('click', async () => {
-                if (prayerPending.has(pendingKey)) return;
+                if (prayerPending.has(pendingKey) || dateStr !== prayerDateStr()) return;
 
                 btn.classList.remove('prayer-pop');
                 void btn.offsetWidth;
@@ -1415,10 +1419,8 @@
                     });
                     const d = await r.json();
                     if (d.success) {
-                        prayerCache[dateStr] = clonePrayerState(d.prayers);
-                        if (d.stats) {
-                            updatePrayerStatsFromData(d.stats);
-                        }
+                        // Other buttons can still have writes in flight.
+                        prayerCache[dateStr][p.id] = !!d.prayers[p.id];
                     } else {
                         prayerCache[dateStr] = {
                             ...clonePrayerState(prayerCache[dateStr]),
@@ -1434,7 +1436,11 @@
                     toast('Connection error');
                 } finally {
                     prayerPending.delete(pendingKey);
-                    renderPrayerPage();
+                    if (dateStr === prayerDateStr()) renderPrayerPage();
+                    else {
+                        fetchPrayerWeekStrip();
+                        fetchPrayerStats();
+                    }
                 }
             });
 
@@ -1448,23 +1454,31 @@
         const label = $('#prayer-progress-label');
         if (label) label.textContent = `${completedCount} / ${PRAYERS.length} completed`;
 
-        fetchPrayerWeekStrip();
-        fetchPrayerStats();
+        if (!pending) {
+            fetchPrayerWeekStrip();
+            fetchPrayerStats();
+        }
     }
 
+    let weekRequest = 0;
+    let statsRequest = 0;
+
     async function fetchPrayerWeekStrip() {
+        const request = ++weekRequest;
         const strip = $('#prayer-week-strip');
         const dateStr = prayerDateStr();
 
         try {
             const r = await fetch(`/api/prayers/week?date=${dateStr}`);
             const d = await r.json();
+            if (request !== weekRequest || dateStr !== prayerDateStr()) return;
             if (d.success && d.week) {
                 renderWeekStripFromData(d.week);
                 return;
             }
         } catch (e) {
         }
+        if (request !== weekRequest || dateStr !== prayerDateStr()) return;
         strip.innerHTML = '';
         const dayLabels = ['M','T','W','T','F','S','S'];
         dayLabels.forEach(l => {
@@ -1480,7 +1494,10 @@
         strip.innerHTML = '';
 
         weekData.forEach(day => {
-            const circle = document.createElement('div');
+            const circle = document.createElement('button');
+            circle.type = 'button';
+            circle.setAttribute('aria-label', `${day.date}, ${day.completed_count} of 5 completed`);
+            circle.setAttribute('aria-pressed', String(day.date === prayerDateStr()));
             circle.className = 'prayer-day-circle';
             if (day.is_complete) circle.classList.add('completed');
             else if (day.completed_count > 0) circle.classList.add('partial');
@@ -1499,10 +1516,11 @@
     }
 
     async function fetchPrayerStats() {
+        const request = ++statsRequest;
         try {
             const r = await fetch('/api/prayers/stats');
             const d = await r.json();
-            if (d.success) {
+            if (request === statsRequest && d.success) {
                 updatePrayerStatsFromData(d);
             }
         } catch (e) {

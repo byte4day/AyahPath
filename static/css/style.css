@@ -3477,3 +3477,16 @@ input:checked+.slider:before {
                 radial-gradient(900px 540px at 80% 22%, rgba(251, 191, 36, 0.04), transparent 65%),
                 var(--bg-0);
 }
+
+.prayer-today-badge:enabled {
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+.prayer-day-circle[aria-pressed="true"],
+.prayer-day-circle:focus-visible,
+.prayer-today-badge:focus-visible {
+    outline: 2px solid var(--emerald);
+    outline-offset: 3px;
+}
