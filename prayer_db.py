@@ -31,10 +31,19 @@ def init_db():
         conn.executescript(SCHEMA_SQL)
     logger.info(f'Prayer database initialized at {DB_PATH}')
 
+def parse_day(value):
+    day = date.fromisoformat(value)
+    if day.isoformat() != value:
+        raise ValueError('Expected YYYY-MM-DD')
+    return day
+
+
 def toggle_prayer(user_id, prayer_date_str, prayer_id):
+    parse_day(prayer_date_str)
     if prayer_id not in VALID_PRAYERS:
         raise ValueError(f'Invalid prayer_id: {prayer_id}. Must be one of {VALID_PRAYERS}')
     with get_db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
         row = conn.execute('SELECT id, completed FROM prayer_logs WHERE user_id=? AND prayer_date=? AND prayer_id=?', (user_id, prayer_date_str, prayer_id)).fetchone()
         now = datetime.utcnow().isoformat()
         if row and row['completed'] == 1:
@@ -51,6 +60,7 @@ def toggle_prayer(user_id, prayer_date_str, prayer_id):
     return new_state
 
 def get_prayers_for_date(user_id, prayer_date_str):
+    parse_day(prayer_date_str)
     with get_db() as conn:
         rows = conn.execute('SELECT prayer_id, completed FROM prayer_logs WHERE user_id=? AND prayer_date=? AND completed=1', (user_id, prayer_date_str)).fetchall()
     result = {p: False for p in VALID_PRAYERS}
@@ -61,7 +71,7 @@ def get_prayers_for_date(user_id, prayer_date_str):
 
 def get_week_summary(user_id, reference_date_str=None):
     if reference_date_str:
-        ref = date.fromisoformat(reference_date_str)
+        ref = parse_day(reference_date_str)
     else:
         ref = date.today()
     dow = ref.weekday()
@@ -79,14 +89,38 @@ def get_week_summary(user_id, reference_date_str=None):
         result.append({'date': d, 'day_label': day_labels[i], 'completed_count': s.get('completed_count', 0), 'is_complete': bool(s.get('is_complete', 0)), 'is_today': d == today_str})
     return result
 
+def _current_streak(conn, user_id, today):
+    # A missed day ends a run even if no new logs have been written.
+    rows = conn.execute(
+        "SELECT prayer_date FROM prayer_daily_summary "
+        "WHERE user_id=? AND is_complete=1 AND prayer_date<=? ORDER BY prayer_date DESC",
+        (user_id, today.isoformat()))
+    streak = 0
+    expected = today.toordinal()
+    for row in rows:
+        try:
+            day = parse_day(row['prayer_date']).toordinal()
+        except ValueError:
+            continue  # Older versions accepted invalid date keys.
+        if not streak and day == expected - 1:
+            expected = day
+        if day != expected:
+            break
+        streak += 1
+        expected -= 1
+    return streak
+
+
 def get_prayer_stats(user_id):
+    today = date.today()
     with get_db() as conn:
         streak_row = conn.execute('SELECT * FROM prayer_streaks WHERE user_id=?', (user_id,)).fetchone()
-        week_start = (date.today() - timedelta(days=6)).isoformat()
-        week_row = conn.execute('SELECT COALESCE(SUM(completed_count), 0) as week_prayed FROM prayer_daily_summary WHERE user_id=? AND prayer_date >= ?', (user_id, week_start)).fetchone()
+        streak = _current_streak(conn, user_id, today)
+        week_start = (today - timedelta(days=6)).isoformat()
+        week_row = conn.execute('SELECT COALESCE(SUM(completed_count), 0) as week_prayed FROM prayer_daily_summary WHERE user_id=? AND prayer_date BETWEEN ? AND ?', (user_id, week_start, today.isoformat())).fetchone()
         week_prayed = week_row['week_prayed'] if week_row else 0
         week_total = 7 * 5
-    return {'current_streak': streak_row['current_streak'] if streak_row else 0, 'longest_streak': streak_row['longest_streak'] if streak_row else 0, 'total_prayers': streak_row['total_prayers_logged'] if streak_row else 0, 'total_complete_days': streak_row['total_complete_days'] if streak_row else 0, 'week_completion_pct': round(week_prayed / week_total * 100) if week_total > 0 else 0}
+    return {'current_streak': streak, 'longest_streak': streak_row['longest_streak'] if streak_row else 0, 'total_prayers': streak_row['total_prayers_logged'] if streak_row else 0, 'total_complete_days': streak_row['total_complete_days'] if streak_row else 0, 'week_completion_pct': round(week_prayed / week_total * 100) if week_total > 0 else 0}
 
 def clear_prayer_data(user_id):
     with get_db() as conn:
@@ -104,26 +138,16 @@ def _update_daily_summary(conn, user_id, prayer_date_str):
 
 def _recalculate_streak(conn, user_id):
     rows = conn.execute('SELECT prayer_date FROM prayer_daily_summary WHERE user_id=? AND is_complete=1 ORDER BY prayer_date DESC', (user_id,)).fetchall()
-    complete_dates = set((row['prayer_date'] for row in rows))
+    complete_dates = set()
+    for row in rows:
+        try:
+            complete_dates.add(parse_day(row['prayer_date']))
+        except ValueError:
+            continue
     total_row = conn.execute('SELECT COUNT(*) as cnt FROM prayer_logs WHERE user_id=? AND completed=1', (user_id,)).fetchone()
     total_prayers = total_row['cnt'] if total_row else 0
     total_complete_days = len(complete_dates)
-    streak = 0
-    check_date = date.today()
-    if check_date.isoformat() in complete_dates:
-        streak = 1
-        check_date -= timedelta(days=1)
-    else:
-        check_date = date.today() - timedelta(days=1)
-    for _ in range(365):
-        if check_date.isoformat() in complete_dates:
-            if streak == 0:
-                streak = 1
-            else:
-                streak += 1
-            check_date -= timedelta(days=1)
-        else:
-            break
+    streak = _current_streak(conn, user_id, date.today())
     longest = 0
     current = 0
     if complete_dates:
@@ -131,8 +155,8 @@ def _recalculate_streak(conn, user_id):
         current = 1
         longest = 1
         for i in range(1, len(all_dates)):
-            prev = date.fromisoformat(all_dates[i - 1])
-            curr = date.fromisoformat(all_dates[i])
+            prev = all_dates[i - 1]
+            curr = all_dates[i]
             if (curr - prev).days == 1:
                 current += 1
                 longest = max(longest, current)

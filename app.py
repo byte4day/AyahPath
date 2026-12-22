@@ -175,7 +175,7 @@ def get_personalized_ayah():
 @app.route('/api/reflections', methods=['POST'])
 def create_reflection():
     data = request.get_json(silent=True)
-    if not data:
+    if not isinstance(data, dict) or not data:
         return (jsonify({'success': False, 'error': 'Invalid request'}), 400)
     result = api_call('/api/reflections', method='POST', data=sanitize_proxy_payload(data))
     if result.get('backend_unavailable'):
@@ -235,7 +235,7 @@ def get_goals(user_id):
 @app.route('/api/goals', methods=['POST'])
 def create_goal():
     data = request.get_json(silent=True)
-    if not data:
+    if not isinstance(data, dict) or not data:
         return (jsonify({'success': False, 'error': 'Invalid request'}), 400)
     result = api_call('/api/goals', method='POST', data=sanitize_proxy_payload(data))
     if result.get('backend_unavailable'):
@@ -298,7 +298,10 @@ def get_history():
 
 @app.route('/api/save', methods=['POST'])
 def save_reflection_manual():
-    data = sanitize_proxy_payload(request.get_json(silent=True) or {})
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(success=False, error='Expected a JSON object'), 400
+    data = sanitize_proxy_payload(payload)
     result = api_call('/api/save', method='POST', data=data)
     if result.get('backend_unavailable'):
         return (jsonify({'success': False, 'error': 'Backend not available'}), 503)
@@ -307,7 +310,7 @@ def save_reflection_manual():
 @app.route('/api/activity', methods=['POST'])
 def record_activity():
     data = request.get_json(silent=True)
-    if not data:
+    if not isinstance(data, dict) or not data:
         return (jsonify({'success': False, 'error': 'Invalid request'}), 400)
     result = api_call('/api/activity', method='POST', data=sanitize_proxy_payload(data))
     if result.get('backend_unavailable'):
@@ -391,6 +394,8 @@ def get_prayer_week():
     try:
         week = get_week_summary(user_id, ref_date)
         return (jsonify({'success': True, 'week': week}), 200)
+    except (ValueError, OverflowError):
+        return jsonify(success=False, error='Expected a valid date in YYYY-MM-DD format'), 400
     except Exception as e:
         logger.error(f'Error getting week summary: {e}')
         return (jsonify({'success': False, 'error': 'Failed to load prayer week'}), 500)
@@ -421,13 +426,17 @@ def get_prayers(prayer_date):
     try:
         prayers = get_prayers_for_date(user_id, prayer_date)
         return (jsonify({'success': True, 'date': prayer_date, 'prayers': prayers}), 200)
+    except (ValueError, OverflowError):
+        return jsonify(success=False, error='Expected a valid date in YYYY-MM-DD format'), 400
     except Exception as e:
         logger.error(f'Error getting prayers: {e}')
         return (jsonify({'success': False, 'error': 'Failed to load prayers'}), 500)
 
 @app.route('/api/prayers/<prayer_date>/<prayer_id>', methods=['POST'])
 def toggle_prayer_route(prayer_date, prayer_id):
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True) if request.get_data() else {}
+    if not isinstance(data, dict):
+        return jsonify(success=False, error='Expected a JSON object'), 400
     user_id = normalize_user_id(data.get('user_id', 'anonymous_user'))
     try:
         new_state = toggle_prayer(user_id, prayer_date, prayer_id)
